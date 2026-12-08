@@ -86,13 +86,30 @@ cleanup()
 }
 trap cleanup EXIT
 
+# cdirip exits normally after skipping a truncated track, so check what it says too.
+check_rip ()
+{
+    if [ "$rip_status" -ne 0 ] || [[ "$rip_output" == *"seems truncated"* ]]; then
+        echo "$rip_output" | tail -n 5
+        echo "Error: could not extract every track from the CDI file. It may be damaged, or /var/tmp may be full. Nothing has been burned to disc."
+        exit 1
+    fi
+}
+
 if [ ! -f "$1" ]; then
     echo "Error: Can not open file: "$1""
     exit 1
 else
  # Interesting, file command misreports cdi file type. So we need to use cdirip itself to see if it is a CDI file or not (executed from the $tmp dir). If it isn't try to extract it with 7-zip.
-    if cdirip "$1" "$tmp" | grep "Unsupported image version" > /dev/null 2>&1; then
+    rip_output=$(cdirip "$1" "$tmp")
+    rip_status=$?
+    if [[ "$rip_output" == *"Unsupported image version"* ]]; then
         7za e "$1" -o$tmp
+        # 1 is only a warning.
+        if [ $? -gt 1 ]; then
+            echo "Error: could not extract the archive file $1. It may be damaged, or /var/tmp may be full. Nothing has been burned to disc."
+            exit 1
+        fi
         multiple_cdi_files=$(ls -1a $tmp/*.cdi $tmp/*.CDI 2> /dev/null | wc -l)
 
         if [[ $multiple_cdi_files -gt 1 ]]; then
@@ -108,10 +125,24 @@ else
         fi
         extracted_cdi_file=$(ls -1a  $tmp/*.cdi $tmp/*.CDI 2> /dev/null)
        # echo "Extracting CDI file: $extracted_cdi_file..."
-        cdirip "$extracted_cdi_file" $tmp
+        rip_output=$(cdirip "$extracted_cdi_file" $tmp)
+        rip_status=$?
+        check_rip
     else
+        check_rip
         echo "Extracted CDI file: $1..."
     fi
+fi
+
+# Both sessions have to be there before the first one is burned.
+if [ -f "$tmp/taudio01.wav" ]; then
+    second_session=$(ls $tmp/tdata*.iso 2> /dev/null)
+else
+    second_session=$(ls $tmp/tdata02.iso 2> /dev/null)
+fi
+if [ -z "$second_session" ]; then
+    echo "Error: $1 has no second session that DCDIB can burn. Nothing has been burned to disc."
+    exit 1
 fi
 
 set -e
