@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Dreamcast CDI Burner
+GenericName=Disc Burner
+Comment=Burn Dreamcast CDI images to CD-R with dcdib
+Exec="@BIN@/dcdib-gui" %f
+Icon=dcdib-gui
+Terminal=false
+Categories=AudioVideo;DiscBurning;
+MimeType=application/x-discjuggler-cd-image;
+Keywords=dreamcast;cdi;burn;cd-r;dcdib;
+StartupNotify=true

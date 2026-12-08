@@ -1,0 +1,539 @@
+#!/usr/bin/python3 -I
+"""A small window around dcdib, the Dreamcast CDI burner.
+
+Picking a file checks it without root: archives are unpacked (which also proves
+they aren't corrupt) and cdirip reads the track layout. Burning hands the CDI to
+the dcdib script, as root, through pkexec and burn-helper.
+"""
+
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+try:
+    from PySide6.QtCore import QProcess, QSettings, Qt, QTimer
+    from PySide6.QtGui import QFontDatabase, QIcon
+    from PySide6.QtWidgets import (
+        QApplication, QComboBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel,
+        QLineEdit, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
+        QVBoxLayout, QWidget,
+    )
+except ImportError:  # Debian 12 and Ubuntu 24.04 don't package PySide6
+    from PyQt6.QtCore import QProcess, QSettings, Qt, QTimer
+    from PyQt6.QtGui import QFontDatabase, QIcon
+    from PyQt6.QtWidgets import (
+        QApplication, QComboBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel,
+        QLineEdit, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
+        QVBoxLayout, QWidget,
+    )
+
+HERE = Path(__file__).resolve().parent
+TMP = "/var/tmp"  # where dcdib unpacks too
+SPEEDS = (1, 2, 4, 8, 10, 12, 16, 24, 32, 40, 48)
+SECTORS_80_MIN = 80 * 60 * 75
+
+AUDIO_DATA = "Audio + data"
+DATA_DATA = "Data + data"
+
+
+def tool(name, *args):
+    """Command line for one of dcdib's bundled programs.
+
+    Skips the bash wrappers in bin/, so that killing the process kills the tool.
+    """
+    bin_dir = HERE / "bin"
+    return [str(bin_dir / "ld-linux-x86-64.so.2"), "--library-path", str(bin_dir),
+            str(bin_dir / f"{name}2"), *map(str, args)]
+
+
+def parse_layout(text):
+    """`cdirip -info` output -> sessions, each a list of (is_audio, lba, sectors)."""
+    sessions = []
+    for m in re.finditer(r"^Session \d+ has|Type: (\w+)/\d+\s+Size: (-?\d+)\s+LBA: (-?\d+)",
+                         text, re.M):
+        if m[1] is None:
+            sessions.append([])
+        else:
+            sessions[-1].append((m[1] == "Audio", int(m[3]), int(m[2])))
+    return [s for s in sessions if s]  # a trailing open session has no tracks
+
+
+def boot_method(sessions):
+    """Which of dcdib's two burn paths fits, or None if it would ruin the disc."""
+    if len(sessions) != 2:
+        return None
+    first, second = ([audio for audio, _, _ in s] for s in sessions)
+    if all(first) and not any(second):
+        return AUDIO_DATA
+    if first == second == [False]:
+        return DATA_DATA
+    return None
+
+
+def find_drives():
+    """[(device, label)] for every optical drive."""
+    drives = []
+    for block in sorted(Path("/sys/class/block").glob("sr*")):
+        try:
+            name = " ".join((block / "device" / f).read_text().strip()
+                            for f in ("vendor", "model"))
+        except OSError:
+            name = "Optical drive"
+        drives.append((f"/dev/{block.name}", f"{name} ({block.name})"))
+    return drives
+
+
+def disc_problem(device):
+    """What's wrong with the disc in the drive, from udev's records, or ''."""
+    out = subprocess.run(["udevadm", "info", "-q", "property", "-n", device],
+                         capture_output=True, text=True).stdout
+    props = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    if "ID_CDROM_MEDIA" not in props:
+        return "Insert a blank CD-R."
+    if "ID_CDROM_MEDIA_CD" in props:  # a finished CD-R looks like a pressed CD
+        return "The disc in the drive is not blank."
+    if "ID_CDROM_MEDIA_CD_R" not in props:
+        return "The disc in the drive is not a CD-R."
+    if props.get("ID_CDROM_MEDIA_STATE") != "blank":
+        return "The disc in the drive is not blank."
+    return ""
+
+
+class Window(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Dreamcast CDI Burner")
+        self.setAcceptDrops(True)
+
+        self.settings = QSettings("dcdib", "dcdib-gui")
+        self.proc = None         # the running check or burn
+        self.burning = False     # also during a dry run
+        self.dry_run = False
+        self.cancelled = False
+        self.image = None        # checked CDI, ready to burn
+        self.unpacked = None     # TemporaryDirectory holding an unpacked CDI
+        self.sessions = []
+        self.image_problem = ""  # why the chosen file can't be burned
+        self.burn_problem = ""   # why the last burn failed
+
+        # Read-only, so it always names the image that was checked and will be burned.
+        self.path = QLineEdit(readOnly=True, acceptDrops=False,
+                              placeholderText="CDI image, or an archive with one inside")
+        self.browse = QPushButton(QIcon.fromTheme("document-open"), "Browse…")
+        self.browse.setAutoDefault(False)
+        self.browse.clicked.connect(self.choose_file)
+        file_row = QHBoxLayout()
+        file_row.addWidget(self.path, 1)
+        file_row.addWidget(self.browse)
+
+        self.method = QLabel("–")
+        self.method.setToolTip(
+            "How the disc boots. Some later Dreamcasts can't boot Audio + data discs,\n"
+            "and the last ones made (from about October 2000) can't boot CD-Rs at all.")
+
+        self.drive = QComboBox(sizeAdjustPolicy=QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.drive.activated.connect(self.save_drive)
+        self.speed = QComboBox()
+        for s in SPEEDS:
+            self.speed.addItem(f"{s}x", str(s))
+        self.speed.setCurrentIndex(max(0, self.speed.findData(self.settings.value("speed"))))
+        self.speed.activated.connect(
+            lambda: self.settings.setValue("speed", self.speed.currentData()))
+
+        form = QFormLayout()
+        form.addRow("Image:", file_row)
+        form.addRow("Boot method:", self.method)
+        form.addRow("Burner:", self.drive)
+        form.addRow("Speed:", self.speed)
+
+        self.problem_icon = QLabel()
+        self.problem_icon.setPixmap(QIcon.fromTheme("dialog-warning").pixmap(22, 22))
+        self.problem = QLabel(wordWrap=True, textFormat=Qt.TextFormat.PlainText)
+        self.problem.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        problem_row = QHBoxLayout()
+        problem_row.addWidget(self.problem_icon, 0, Qt.AlignmentFlag.AlignTop)
+        problem_row.addWidget(self.problem, 1)
+
+        self.progress = QProgressBar()
+        self.log = QPlainTextEdit(readOnly=True, maximumBlockCount=5000)
+        self.log.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
+        self.log.setMinimumHeight(200)
+
+        self.log_button = QPushButton("Log", checkable=True)
+        self.log_button.toggled.connect(self.show_log)
+        self.cancel = QPushButton(QIcon.fromTheme("dialog-cancel"), "Cancel")
+        self.cancel.clicked.connect(self.cancel_clicked)
+        self.burn = QPushButton(QIcon.fromTheme("tools-media-optical-burn"), "Burn")
+        self.burn.clicked.connect(lambda: self.start_burn())
+        self.dry_run_button = QPushButton("Dry Run")
+        self.dry_run_button.setToolTip("Test the bigger session with the laser off.")
+        self.dry_run_button.clicked.connect(lambda: self.start_burn(dry_run=True))
+        buttons = QHBoxLayout()
+        buttons.addWidget(self.log_button)
+        buttons.addStretch(1)
+        buttons.addWidget(self.cancel)
+        buttons.addWidget(self.dry_run_button)
+        buttons.addWidget(self.burn)
+
+        layout = QVBoxLayout(self)
+        layout.addLayout(form)
+        layout.addLayout(problem_row)
+        layout.addWidget(self.progress)
+        layout.addWidget(self.log, 1)
+        layout.addStretch(0)
+        layout.addLayout(buttons)
+
+        self.log.hide()
+        self.resize(560, 0)
+        self.refresh()
+        self.timer = QTimer(self, interval=2000)
+        self.timer.timeout.connect(self.refresh)
+        self.timer.start()
+
+    # ---- state shown in the window
+
+    def refresh(self):
+        """Re-read the drives and bring every control up to date."""
+        busy = self.proc is not None
+        if not self.burning:
+            self.refresh_drives()
+        self.path.setEnabled(not self.burning)
+        self.browse.setEnabled(not self.burning)
+        self.drive.setEnabled(not self.burning and self.drive.count() > 0)
+        self.speed.setEnabled(not self.burning)
+        self.progress.setVisible(busy)
+        self.cancel.setVisible(busy)
+        self.cancel.setEnabled(not self.cancelled)
+        for button in (self.burn, self.dry_run_button):
+            button.setVisible(not self.burning)
+            button.setEnabled(not busy and self.image is not None and self.drive.count() > 0)
+
+        text = "" if busy else self.current_problem()
+        self.problem.setText(text)
+        self.problem.setVisible(bool(text))
+        self.problem_icon.setVisible(bool(text))
+
+    def current_problem(self):
+        if self.image_problem or self.burn_problem:
+            return self.image_problem or self.burn_problem
+        if not self.drive.count():
+            return "No CD burner found. Connect one to burn."
+        if not self.image:
+            return ""
+        _, lba, sectors = self.sessions[-1][-1]
+        if lba + sectors > SECTORS_80_MIN:
+            minutes = -(-(lba + sectors) // (60 * 75))
+            return f"This image is {minutes} minutes long. It won't fit an 80-minute CD-R."
+        return disc_problem(self.drive.currentData())
+
+    def refresh_drives(self):
+        drives = find_drives()
+        if drives == [(self.drive.itemData(i), self.drive.itemText(i))
+                      for i in range(self.drive.count())]:
+            return
+        self.drive.clear()
+        for device, label in drives:
+            self.drive.addItem(label, device)
+        self.drive.setCurrentIndex(
+            max(0, self.drive.findData(self.settings.value("burner"))))
+
+    def save_drive(self):
+        self.settings.setValue("burner", self.drive.currentData())
+        self.burn_problem = ""
+        self.refresh()
+
+    def show_log(self, shown):
+        self.log.setVisible(shown)
+        QTimer.singleShot(0, lambda: self.resize(self.width(), 0 if not shown else 520))
+
+    # ---- running programs
+
+    def run(self, argv, done, output=lambda text: None, stdin=False):
+        """Run argv; `output` gets text as it arrives, `done` the exit code and all of it."""
+        proc = QProcess(self)
+        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        if not stdin:
+            proc.setStandardInputFile(QProcess.nullDevice())
+        chunks = []
+
+        def read():
+            text = bytes(proc.readAllStandardOutput()).decode("utf-8", "replace")
+            if text and proc is self.proc:
+                chunks.append(text)
+                output(text)
+
+        def finished(code, status):
+            read()
+            proc.deleteLater()
+            if proc is self.proc:  # else: replaced by a newer file
+                self.proc = None
+                done(code if status == QProcess.ExitStatus.NormalExit else -1, "".join(chunks))
+                self.refresh()
+
+        def failed(error):
+            if error == QProcess.ProcessError.FailedToStart:
+                chunks.append(proc.errorString())
+                finished(-1, QProcess.ExitStatus.NormalExit)
+
+        proc.readyReadStandardOutput.connect(read)
+        proc.finished.connect(finished)
+        proc.errorOccurred.connect(failed)
+        self.proc = proc
+        proc.start(argv[0], argv[1:])
+        self.refresh()
+
+    def stop_check(self):
+        proc, self.proc = self.proc, None
+        if proc:
+            proc.kill()
+            proc.waitForFinished(2000)
+
+    # ---- choosing and checking an image
+
+    def choose_file(self):
+        start = self.path.text() or str(Path.home())
+        name, _ = QFileDialog.getOpenFileName(
+            self, "Choose an image", start,
+            "Dreamcast images (*.cdi *.CDI *.zip *.7z *.xz *.gz *.bz2 *.tar *.cab);;All files (*)")
+        if name:
+            self.open(name)
+
+    def open(self, name):
+        if self.burning:
+            return
+        self.stop_check()
+        self.drop_unpacked()
+        path = Path(name).absolute()
+        self.path.setText(str(path))
+        self.image = None
+        self.sessions = []
+        self.image_problem = self.burn_problem = ""
+        self.method.setText("–")
+        self.log.clear()
+
+        if not path.is_file():
+            self.image_problem = "File not found."
+        elif path.stat().st_size == 0:
+            self.image_problem = "This file is empty. It may still be downloading."
+        elif path.suffix.lower() == ".gdi":
+            self.image_problem = self.gdi_text("This")
+        else:
+            self.set_progress("Checking…")
+            self.run(tool("cdirip", path, "-info"),
+                     lambda code, text: self.info_done(path, code, text))
+        self.refresh()
+
+    @staticmethod
+    def gdi_text(what):
+        return (f"{what} is a GDI image, a full GD-ROM dump. "
+                "dcdib can only burn CDI images, and a GDI is too big for a CD-R.")
+
+    def info_done(self, path, code, text):
+        if code == 0:
+            self.add_log(text)
+            self.sessions = parse_layout(text)
+            method = boot_method(self.sessions)
+            if method:
+                self.image = path
+                self.method.setText(method)
+            else:
+                self.image_problem = ("dcdib can't burn this image's track layout. "
+                                      "It needs audio + data or data + data sessions.")
+        elif self.unpacked:
+            self.add_log(text)
+            self.image_problem = "The CDI image inside this archive is damaged."
+        else:  # not a CDI, so maybe an archive
+            self.run(tool("7za", "l", "-ba", "-slt", "--", path),
+                     lambda code, text: self.list_done(path, code, text))
+
+    def list_done(self, path, code, text):
+        self.add_log(text)
+        names = [n.lower() for n in re.findall(r"^Path = (.*)", text, re.M)]
+        images = sum(n.endswith(".cdi") for n in names)
+        if code not in (0, 1):  # 1 is only a warning
+            self.image_problem = ("Not a CDI image or a readable archive. "
+                                  "The download may be damaged or unfinished.")
+        elif images == 1:
+            try:
+                self.unpacked = tempfile.TemporaryDirectory(prefix="dcdib-gui.", dir=TMP)
+            except OSError as e:
+                self.image_problem = f"Could not make a folder in {TMP} to unpack this: {e.strerror}."
+                return
+            self.set_progress("Unpacking… %p%", 100)
+            self.run(tool("7za", "e", "-y", "-bsp1", "-r", "-ssc-", f"-o{self.unpacked.name}",
+                          "--", path, "*.cdi"),
+                     self.unpack_done, self.unpack_output)
+        elif images:
+            self.image_problem = (f"This archive has {images} CDI images in it. "
+                                  "Unpack it and choose one.")
+        elif any(n.endswith(".gdi") for n in names):
+            self.image_problem = self.gdi_text("Inside this archive")
+        else:
+            self.image_problem = "There is no CDI image in this file."
+
+    def unpack_output(self, text):
+        if percent := re.findall(r"(\d+)%", text):
+            self.progress.setValue(int(percent[-1]))
+
+    def unpack_done(self, code, text):
+        found = [f for f in Path(self.unpacked.name).iterdir()
+                 if f.is_file() and not f.is_symlink()]
+        if code not in (0, 1) or len(found) != 1:
+            self.add_log(text)
+            self.drop_unpacked()
+            self.image_problem = ("Could not unpack this archive. "
+                                  "The download may be damaged, or the disk full.")
+            return
+        self.set_progress("Checking…")
+        self.run(tool("cdirip", found[0], "-info"),
+                 lambda code, text: self.info_done(found[0], code, text))
+
+    def drop_unpacked(self):
+        if self.unpacked:
+            self.unpacked.cleanup()
+            self.unpacked = None
+
+    # ---- burning
+
+    def start_burn(self, dry_run=False):
+        self.burn_problem = ""
+        try:
+            size = self.image.stat().st_size
+        except OSError:
+            self.open(self.path.text())  # file went away; say so
+            return
+        if shutil.disk_usage(TMP).free < size * 1.1:
+            self.burn_problem = f"Not enough free space in {TMP} to unpack the image."
+            self.refresh()
+            return
+
+        self.burning = True
+        self.dry_run = dry_run
+        self.cancelled = False
+        self.pending = ""
+        self.session = 0
+        self.tracks_seen = []
+        self.log.clear()
+        self.set_progress("Preparing…")
+        self.run(["pkexec", str(HERE / "burn-helper"),
+                  self.drive.currentData(), self.speed.currentData(),
+                  *(["-d"] if dry_run else []), str(self.image)],
+                 self.burn_done, self.burn_output, stdin=True)
+
+    def burn_output(self, text):
+        # cdrecord redraws its progress line with \r, so a \n or \r ends a piece.
+        *pieces, self.pending = re.split(r"(?<=[\r\n])", self.pending + text)
+        for piece in pieces:
+            self.burn_line(piece)
+            if piece.endswith("\n") and piece.strip():
+                self.add_log(re.sub(r"\x08+[ \d]+seconds\.", "", piece))
+
+    def burn_line(self, line):
+        if "Starting to write CD" in line:
+            self.session += 1
+        elif self.cancelled:
+            pass
+        elif m := re.search(r"Track (\d+):\s+(\d+) of\s+(\d+) MB written", line):
+            track = (self.session, m[1])
+            if track not in self.tracks_seen:
+                self.tracks_seen.append(track)
+            sessions = self.sessions
+            if self.dry_run:  # dcdib only does the bigger one
+                sessions = [max(sessions, key=lambda s: sum(t[2] for t in s))]
+            sizes = [sectors for s in sessions for _, _, sectors in s]
+            what = "Dry run" if self.dry_run else f"Burning session {self.session} of 2"
+            at = min(len(self.tracks_seen), len(sizes)) - 1
+            done = sum(sizes[:at]) + sizes[at] * int(m[2]) / max(1, int(m[3]))
+            self.set_progress(f"{what}… %p%", 100,
+                              int(100 * done / sum(sizes)))
+        elif line.startswith("Fixating..."):
+            self.set_progress("Finishing dry run…" if self.dry_run else
+                              f"Closing session {self.session} of 2…")
+
+    def burn_done(self, code, text):
+        self.burning = False
+        if self.pending.strip():
+            self.add_log(self.pending)
+        if code == 0:
+            self.refresh()
+            QMessageBox.information(
+                self, self.windowTitle(),
+                "Dry run finished. Nothing was written to the disc."
+                if self.dry_run else "The disc is ready.")
+        elif code == 126 or self.cancelled:  # 126: password prompt dismissed
+            pass
+        elif code == 127 and not self.session:
+            self.burn_problem = "Not authorised to burn."
+        else:
+            # cdrecord says what went wrong, then often adds fifo statistics.
+            errors = [e for e in re.findall(r"^(?:cdrecord2?|Error): (.+)", text, re.M)
+                      if not re.match(r"fifo|Warning|Insufficient|For possible", e)]
+            what = "Dry run" if self.dry_run else "Burn"
+            self.burn_problem = f"{what} failed: {errors[-1].strip() if errors else 'see the log.'}"
+            self.log_button.setChecked(True)
+        self.cancelled = False
+
+    def cancel_clicked(self):
+        if not self.burning:
+            self.stop_check()
+            self.drop_unpacked()
+            self.refresh()
+        elif self.confirm_cancel() and self.burning:
+            self.cancelled = True
+            self.set_progress("Cancelling…")
+            self.proc.write(b"cancel\n")
+            self.refresh()
+
+    def confirm_cancel(self):
+        if self.dry_run or not self.session:
+            return True  # nothing written
+        return QMessageBox.question(
+            self, self.windowTitle(), "Stop burning? The disc will be ruined."
+        ) == QMessageBox.StandardButton.Yes
+
+    # ---- small things
+
+    def set_progress(self, text, maximum=0, value=0):
+        """No maximum: busy bar."""
+        self.progress.setRange(0, maximum)
+        self.progress.setValue(value)
+        self.progress.setFormat(text)
+
+    def add_log(self, text):
+        self.log.appendPlainText(text.replace("\r", "").strip("\n"))
+
+    def dragEnterEvent(self, event):
+        if not self.burning and any(u.isLocalFile() for u in event.mimeData().urls()):
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        self.open(next(u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()))
+
+    def closeEvent(self, event):
+        if self.burning:
+            QMessageBox.information(self, self.windowTitle(),
+                                    "The burner is busy. Wait for it, or cancel it first.")
+            event.ignore()
+            return
+        self.stop_check()
+        self.drop_unpacked()
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setApplicationName("dcdib-gui")
+    app.setApplicationDisplayName("Dreamcast CDI Burner")
+    app.setDesktopFileName("dcdib-gui")
+    app.setWindowIcon(QIcon.fromTheme("dcdib-gui"))
+    window = Window()
+    window.show()
+    if len(sys.argv) > 1:
+        window.open(sys.argv[1])
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

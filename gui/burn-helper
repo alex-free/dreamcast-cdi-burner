@@ -1,0 +1,26 @@
+#!/bin/bash
+# Started as root by dcdib-gui (through pkexec): burn-helper <burner> <speed> [-d] <cdi file>
+# The GUI can't signal a root process, so it writes "cancel" to our stdin.
+cd "$(dirname "$(readlink -f "$0")")" || exit 1
+
+export DCDIB_BURNER=$1 DCDIB_SPEED=$2
+shift 2
+
+# If the GUI dies, its end of the output pipe closes. Don't let that kill a burn.
+trap '' PIPE
+
+setsid ./dcdib "$@" </dev/null &
+pid=$!
+
+while kill -0 "$pid" 2>/dev/null; do
+    if read -r -t 1 line; then
+        # Retry, as setsid may not have made the process group yet.
+        while [[ $line == cancel ]] && kill -0 "$pid" 2>/dev/null; do
+            kill -TERM -- "-$pid" 2>/dev/null && break
+            sleep 0.01
+        done
+    elif (( $? <= 128 )); then
+        break # stdin closed, not a timeout: the GUI is gone, let the burn finish
+    fi
+done
+wait "$pid"

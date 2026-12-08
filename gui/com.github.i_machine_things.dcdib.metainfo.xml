@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.github.i_machine_things.dcdib</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>BSD-3-Clause</project_license>
+  <name>Dreamcast CDI Burner</name>
+  <summary>Burn Dreamcast CDI images to CD-R</summary>
+  <developer id="com.github.i_machine_things">
+    <name>i-machine-things, Alex Free</name>
+  </developer>
+  <description>
+    <p>Burns self-booting Sega Dreamcast CDI images, or archives containing one, from a small window or with the dcdib command.</p>
+  </description>
+  <launchable type="desktop-id">dcdib-gui.desktop</launchable>
+  <icon type="stock">dcdib-gui</icon>
+  <categories>
+    <category>AudioVideo</category>
+    <category>DiscBurning</category>
+  </categories>
+  <url type="homepage">https://github.com/alex-free/dreamcast-cdi-burner</url>
+  <content_rating type="oars-1.1"/>
+</component>

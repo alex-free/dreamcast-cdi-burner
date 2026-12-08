@@ -82,10 +82,11 @@ if [ ! -f ""$(dirname "$0")"/config/burner.txt" ]; then
     own_config
 fi
 
-burner=$(cat config/burner.txt)
+# The GUI keeps its own settings, and passes them in these.
+burner="${DCDIB_BURNER:-$(cat config/burner.txt)}"
 echo -e "\nBurner: $burner"
 
-burn_speed=$(cat config/burn-speed.txt)
+burn_speed="${DCDIB_SPEED:-$(cat config/burn-speed.txt)}"
 echo -e "\nBurn speed: "$burn_speed"x"
 
 # cdrecord does not check this itself. Never risk a real burn on a drive that can't keep the laser off.

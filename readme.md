@@ -14,6 +14,7 @@ _by Alex Free_
 * [CD-R Media](#cd-r-media)
 * [Usage](#usage)
 * [Building From Source](build.md)
+* [GUI](#gui)
 * [License](#license)
 
 ## Downloads
@@ -110,6 +111,10 @@ If your using 2 arguments:
 Note: DCDIB provides a default CD burner config which should work on most if not all Linux distributions (`/dev/sr0`). If you find this to not work on your setup or if you have multiple drives, you can change it. You will know if you need to specify this argument because something like below will be displayed (if you a single burner that isn't at `/dev/sr0`):
 
 ![DCDIB devname](images/dcdib-devname.png)
+
+## GUI
+
+There is also a small window for DCDIB, and a `dcdib` command that works from any folder. See [gui](gui/README.md).
 
 ## License
 

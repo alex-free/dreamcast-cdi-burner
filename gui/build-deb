@@ -1,0 +1,56 @@
+#!/bin/bash
+# Usage: gui/build-deb <release folder made by ./build> <version>
+# Makes dcdib_<version>_amd64.deb in the current folder. Needs patchelf.
+set -e
+[[ $# == 2 && -d $1/bin ]] || { sed -n 2,3p "$0" >&2; exit 1; }
+release=$1 version=$2
+src=$(dirname "$(readlink -f "$0")")
+root=$(mktemp -d)
+trap 'rm -r "${root:?}"' EXIT
+chmod 755 "$root"
+lib=$root/usr/lib/dcdib
+doc=$root/usr/share/doc/dcdib
+
+mkdir -p "$root"/{DEBIAN,etc/dcdib,usr/bin} "$lib" "$doc"
+cp -r "$release/bin" "$lib/"
+cp -r "$release/licenses" "$doc/"
+cp "$src/../license.md" "$doc/copyright"
+install -m 755 "$src"/../dcdib "$src"/{dcdib-run,burn-helper,dcdib-gui} "$lib/"
+echo /dev/sr0 > "$root/etc/dcdib/burner.txt"
+echo 1 > "$root/etc/dcdib/burn-speed.txt"
+ln -s /etc/dcdib "$lib/config"
+ln -s ../lib/dcdib/dcdib-run "$root/usr/bin/dcdib"
+ln -s ../lib/dcdib/dcdib-gui "$root/usr/bin/dcdib-gui"
+install -Dm 644 "$src"/*.policy -t "$root/usr/share/polkit-1/actions"
+install -Dm 644 "$src"/*.metainfo.xml -t "$root/usr/share/metainfo"
+install -Dm 644 "$src/dcdib-gui.svg" -t "$root/usr/share/icons/hicolor/scalable/apps"
+mkdir -p "$root/usr/share/applications"
+sed 's|@BIN@|/usr/bin|' "$src/dcdib-gui.desktop" > "$root/usr/share/applications/dcdib-gui.desktop"
+chmod -R u=rwX,go=rX "$root"
+chmod 644 "$doc"/licenses/*
+
+# These run as root. Drop library search paths left over from compiling, which
+# point into /var/tmp, where anyone could put a library.
+for file in "$lib"/bin/*; do
+    if [[ -n $(patchelf --print-rpath "$file" 2>/dev/null) ]]; then
+        patchelf --remove-rpath "$file"
+    fi
+done
+
+printf '/etc/dcdib/%s\n' burner.txt burn-speed.txt > "$root/DEBIAN/conffiles"
+cat > "$root/DEBIAN/control" <<END
+Package: dcdib
+Version: $version
+Architecture: amd64
+Maintainer: i-machine-things <76786581+i-machine-things@users.noreply.github.com>
+Installed-Size: $(du -sk "$root/usr" | cut -f1)
+Depends: python3, python3-pyside6.qtwidgets | python3-pyqt6, pkexec, udev
+Recommends: sudo, qt6-svg-plugins | libqt6svg6
+Section: otherosfs
+Priority: optional
+Homepage: https://github.com/alex-free/dreamcast-cdi-burner
+Description: burn Dreamcast CDI images to CD-R
+ Burns self-booting Sega Dreamcast CDI images, or archives containing one, from
+ a small window or with the dcdib command. Includes cdrecord, cdirip and 7za.
+END
+dpkg-deb --root-owner-group --build "$root" "dcdib_${version}_amd64.deb"
