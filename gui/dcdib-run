@@ -1,0 +1,17 @@
+#!/bin/bash
+# The `dcdib` command. Upstream dcdib only works from inside its own folder and
+# as root, so this makes the file path absolute, asks for sudo, and goes there.
+self=$(readlink -f "$0")
+
+case $1 in
+    -s|-b) ;;
+    -c|-d) [[ -f $2 ]] && set -- "$1" "$(realpath -- "$2")" ;;
+    *)  [[ -f $1 ]] && set -- "$(realpath -- "$1")" "${@:2}" ;;
+esac
+
+if (( EUID != 0 )); then
+    exec sudo -- "$self" "$@"
+fi
+
+cd "$(dirname "$self")" || exit 1
+exec ./dcdib "$@"

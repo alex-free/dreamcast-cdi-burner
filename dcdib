@@ -1,6 +1,11 @@
 #!/bin/bash
 
 version="v1.1.1"
+check_only=false
+dry_run=false
+dummy=""
+skip_session=""
+dry_run_started=false
 
 unmount_cd () 
 {
@@ -8,6 +13,12 @@ unmount_cd ()
           umount /media/cdrom ||        # Most common
           umount /mnt/cdrom             # For old systems
     )> /dev/null 2>&1  || true
+}
+
+# Make the config belong to whoever owns DCDIB's directory: you for an unzipped release, root for the .deb.
+own_config ()
+{
+    chown -R --reference="$(dirname "$0")" "$(dirname "$0")"/config
 }
 
 echo -e "Dreamcast CDI Burner (DCDIB) $version\n(c) 2024, Alex Free (3-BSD)\n"
@@ -21,7 +32,7 @@ if [ $EUID -ne 0 ]; then
 fi
 
 if [ "$#" -ne 1 ] && [ "$#" -ne 2 ]; then
-    echo -e "Error: DCDIB requires 1 or 2 arguments.\n\nUsage:\n\ndcdib <file>       Burn using <file> as input. <file> is either a CDI file OR a supported compressed archive (7z/xz/cab/zip/gzip/bzip2/tar) containing a CDI file.\n\ndcdib -c <file>     Check the self-boot method that <file> uses, without burning. If you have a late rev 1 Sega Dreamcast that can't boot the audio+data self-boot method used by many CDI files, this option can save you from some wasted CD-Rs.\n\ndcdib -s <burn speed>      Set burn speed to <burn speed> and exit.\n\ndcdib -b <burner>      Set burner to <burner> (i.e. \"/dev/sr0\")." 
+    echo -e "Error: DCDIB requires 1 or 2 arguments.\n\nUsage:\n\ndcdib <file>       Burn using <file> as input. <file> is either a CDI file OR a supported compressed archive (7z/xz/cab/zip/gzip/bzip2/tar) containing a CDI file.\n\ndcdib -c <file>     Check the self-boot method that <file> uses, without burning. If you have a late rev 1 Sega Dreamcast that can't boot the audio+data self-boot method used by many CDI files, this option can save you from some wasted CD-Rs.\n\ndcdib -d <file>     Dry run: test the bigger of the two sessions with the laser off, so nothing is written to the CD-R.\n\ndcdib -s <burn speed>      Set burn speed to <burn speed> and exit.\n\ndcdib -b <burner>      Set burner to <burner> (i.e. \"/dev/sr0\")." 
     exit 1
 fi
 
@@ -34,20 +45,24 @@ if [ $# -eq 2 ]; then
 
         mkdir -p "$(dirname "$0")"/config
         echo "$2" > "$(dirname "$0")"/config/burn-speed.txt
-        chmod -R 777 "$(dirname "$0")"/config
+        own_config
         echo "Burn speed set to \"$2"\"
         exit 0
     elif [ "$1" == "-b" ]; then
         mkdir -p "$(dirname "$0")"/config
         echo "$2" > "$(dirname "$0")"/config/burner.txt
-        chmod -R 777 "$(dirname "$0")"/config
+        own_config
         echo "Burner set to \"$2"\"
         exit 0 
     elif [ "$1" == "-c" ]; then
         check_only=true
         set -- "$2" "$1"
+    elif [ "$1" == "-d" ]; then
+        dry_run=true
+        dummy="-dummy"
+        set -- "$2" "$1"
     else
-        echo "Error: 2 arguments were given, and the first argument was not -s, -b, or -c."
+        echo "Error: 2 arguments were given, and the first argument was not -s, -b, -c, or -d."
         exit 1
     fi
 fi
@@ -56,7 +71,7 @@ if [ ! -f ""$(dirname "$0")"/config/burn-speed.txt" ]; then
     mkdir -p "$(dirname "$0")"/config
     echo "Burn speed config not found, setting to default speed of 1x"
     echo 1 > "$(dirname "$0")"/config/burn-speed.txt
-    chmod -R 777 "$(dirname "$0")"/config
+    own_config
 
 fi
 
@@ -64,14 +79,24 @@ if [ ! -f ""$(dirname "$0")"/config/burner.txt" ]; then
     mkdir -p "$(dirname "$0")"/config
     echo "Burner config not found, setting to default value of /dev/sr0"
     echo "/dev/sr0" > "$(dirname "$0")"/config/burner.txt
-    chmod -R 777 "$(dirname "$0")"/config
+    own_config
 fi
 
-burner=$(cat config/burner.txt)
+# The GUI keeps its own settings, and passes them in these.
+burner="${DCDIB_BURNER:-$(cat config/burner.txt)}"
 echo -e "\nBurner: $burner"
 
-burn_speed=$(cat config/burn-speed.txt)
+burn_speed="${DCDIB_SPEED:-$(cat config/burn-speed.txt)}"
 echo -e "\nBurn speed: "$burn_speed"x"
+
+# cdrecord does not check this itself. Never risk a real burn on a drive that can't keep the laser off.
+if [ "$dry_run" = true ]; then
+    if [[ "$(cdrecord dev="$burner" -prcap 2>&1)" != *"Does support test writing"* ]]; then
+        echo "Error: $burner did not report that it can do a dry run (test writing). Nothing has been written."
+        exit 1
+    fi
+    echo -e "\nDry run: the laser stays off, nothing will be written to disc."
+fi
 
 # Put temp directory in /var/tmp to guarantee enough space.
 tmp=$(mktemp -d --tmpdir -p /var/tmp dcdib.XXX)
@@ -79,6 +104,10 @@ tmp=$(mktemp -d --tmpdir -p /var/tmp dcdib.XXX)
 # When this script exits, automatically delete the temp directory.
 cleanup() 
 { 
+    # The drive acts as if a dry run were really on the disc until the disc is reloaded.
+    if [ "$dry_run_started" = true ]; then
+        cdrecord dev="$burner" -eject > /dev/null 2>&1 || true
+    fi
     if [[ -e "$tmp" ]]; then
         echo "Clearing temp files..."  
         rm -r "$tmp"   
@@ -86,13 +115,30 @@ cleanup()
 }
 trap cleanup EXIT
 
+# cdirip exits normally after skipping a truncated track, so check what it says too.
+check_rip ()
+{
+    if [ "$rip_status" -ne 0 ] || [[ "$rip_output" == *"seems truncated"* ]]; then
+        echo "$rip_output" | tail -n 5
+        echo "Error: could not extract every track from the CDI file. It may be damaged, or /var/tmp may be full. Nothing has been burned to disc."
+        exit 1
+    fi
+}
+
 if [ ! -f "$1" ]; then
     echo "Error: Can not open file: "$1""
     exit 1
 else
  # Interesting, file command misreports cdi file type. So we need to use cdirip itself to see if it is a CDI file or not (executed from the $tmp dir). If it isn't try to extract it with 7-zip.
-    if cdirip "$1" "$tmp" | grep "Unsupported image version" > /dev/null 2>&1; then
+    rip_output=$(cdirip "$1" "$tmp")
+    rip_status=$?
+    if [[ "$rip_output" == *"Unsupported image version"* ]]; then
         7za e "$1" -o$tmp
+        # 1 is only a warning.
+        if [ $? -gt 1 ]; then
+            echo "Error: could not extract the archive file $1. It may be damaged, or /var/tmp may be full. Nothing has been burned to disc."
+            exit 1
+        fi
         multiple_cdi_files=$(ls -1a $tmp/*.cdi $tmp/*.CDI 2> /dev/null | wc -l)
 
         if [[ $multiple_cdi_files -gt 1 ]]; then
@@ -108,11 +154,54 @@ else
         fi
         extracted_cdi_file=$(ls -1a  $tmp/*.cdi $tmp/*.CDI 2> /dev/null)
        # echo "Extracting CDI file: $extracted_cdi_file..."
-        cdirip "$extracted_cdi_file" $tmp
+        rip_output=$(cdirip "$extracted_cdi_file" $tmp)
+        rip_status=$?
+        check_rip
     else
+        check_rip
         echo "Extracted CDI file: $1..."
     fi
 fi
+
+# Both sessions have to be there before the first one is burned.
+if [ -f "$tmp/taudio01.wav" ]; then
+    second_session=$(ls $tmp/tdata*.iso 2> /dev/null)
+else
+    second_session=$(ls $tmp/tdata02.iso 2> /dev/null)
+fi
+if [ -z "$second_session" ]; then
+    echo "Error: $1 has no second session that DCDIB can burn. Nothing has been burned to disc."
+    exit 1
+fi
+
+# After a dry run of one session the drive refuses the other, so only do the bigger one.
+if [ "$dry_run" = true ]; then
+    if [ -f "$tmp/taudio01.wav" ]; then
+        first_size=$(cat $tmp/*.wav | wc -c)
+        second_size=$(cat $tmp/*.iso | wc -c)
+    else
+        first_size=$(stat -c %s $tmp/tdata01.iso)
+        second_size=$(stat -c %s $tmp/tdata02.iso)
+    fi
+    if [ "$first_size" -gt "$second_size" ]; then
+        skip_session=2
+    else
+        skip_session=1
+    fi
+fi
+
+# burn_session <1 or 2> <cdrecord options and files>
+burn_session ()
+{
+    if [ "$1" == "$skip_session" ]; then
+        echo "Dry run: skipping session $1, the smaller one."
+        return
+    fi
+    shift
+    dry_run_started=$dry_run
+    unmount_cd
+    cdrecord $dummy "$@"
+}
 
 set -e
 
@@ -129,20 +218,16 @@ if [ -f "$tmp/taudio01.wav" ]; then
         exit 0
     fi
 
-    unmount_cd
-    cdrecord -speed="$burn_speed" -v dev="$burner" -dao -multi $tmp/*.wav
-    unmount_cd
-    cdrecord -eject -overburn -speed="$burn_speed" -v dev="$burner" -tao -xa $tmp/*.iso
+    burn_session 1 -speed="$burn_speed" -v dev="$burner" -dao -multi $tmp/*.wav
+    burn_session 2 -eject -overburn -speed="$burn_speed" -v dev="$burner" -tao -xa $tmp/*.iso
 elif [ -f "$tmp/tdata01.iso" ]; then
     echo -e "$1 uses the data+data self-boot method. This disc will self-boot on all rev 0 and rev 1 Sega Dreamcast consoles."
     if [ "$check_only" = true ]; then
         exit 0
     fi
 
-    unmount_cd
-    cdrecord -speed="$burn_speed" -v dev="$burner" -tao -multi -xa $tmp/tdata01.iso
-    unmount_cd
-    cdrecord -eject -overburn -speed="$burn_speed" -v dev="$burner" -tao -xa $tmp/tdata02.iso
+    burn_session 1 -speed="$burn_speed" -v dev="$burner" -tao -multi -xa $tmp/tdata01.iso
+    burn_session 2 -eject -overburn -speed="$burn_speed" -v dev="$burner" -tao -xa $tmp/tdata02.iso
 else
     echo "Error: failed to Find burn files, nothing has been burned to disc!"
     ls "$tmp"
@@ -150,4 +235,8 @@ else
 fi
 
 unmount_cd
-echo "Complete!"
+if [ "$dry_run" = true ]; then
+    echo "Dry run complete! Nothing was written to disc."
+else
+    echo "Complete!"
+fi

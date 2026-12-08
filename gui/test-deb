@@ -1,0 +1,22 @@
+#!/bin/bash
+# Installs a dcdib .deb and checks that it starts. Run as root in a throwaway container.
+set -ex
+export DEBIAN_FRONTEND=noninteractive QT_QPA_PLATFORM=offscreen
+apt-get update -qq
+apt-get install -y -qq "$(realpath "$1")" >/dev/null
+
+for tool in "cdrecord -version" "7za i"; do
+    /usr/lib/dcdib/bin/$tool >/dev/null
+done
+/usr/lib/dcdib/bin/cdirip | grep -q CDIrip
+
+dcdib -s 4
+grep -qx 4 /etc/dcdib/burn-speed.txt
+[[ $(stat -Lc '%U %a' /usr/lib/dcdib/config) == "root 755" ]]
+
+status=0
+timeout 5 dcdib-gui || status=$?
+[[ $status == 124 ]] # still running when timeout stopped it
+
+apt-get purge -y -qq dcdib >/dev/null
+[[ ! -e /usr/lib/dcdib && ! -e /etc/dcdib ]]

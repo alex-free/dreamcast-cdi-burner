@@ -14,6 +14,7 @@ _by Alex Free_
 * [CD-R Media](#cd-r-media)
 * [Usage](#usage)
 * [Building From Source](build.md)
+* [GUI](#gui)
 * [License](#license)
 
 ## Downloads
@@ -100,6 +101,8 @@ If your using 2 arguments:
 
 `dcdib -c <file>        Check the self-boot method that <file> uses, without burning. If you have a late rev 1 Sega Dreamcast that can't boot the audio+data self-boot method used by many CDI files, this option can save you from some wasted CD-Rs.`
 
+`dcdib -d <file>        Dry run: test the bigger of the two sessions with the laser off, so nothing is written to the CD-R. Your burner has to support this (test writing), DCDIB checks before starting. The disc is ejected at the end.`
+
 `dcdib -s <burn speed>       Set burn speed to <burn speed> and exit.`
 
 `dcdib -b <burner>      Set burner to <burner> (i.e. "/dev/sr0").`
@@ -108,6 +111,10 @@ If your using 2 arguments:
 Note: DCDIB provides a default CD burner config which should work on most if not all Linux distributions (`/dev/sr0`). If you find this to not work on your setup or if you have multiple drives, you can change it. You will know if you need to specify this argument because something like below will be displayed (if you a single burner that isn't at `/dev/sr0`):
 
 ![DCDIB devname](images/dcdib-devname.png)
+
+## GUI
+
+There is also a small window for DCDIB, and a `dcdib` command that works from any folder. See [gui](gui/README.md).
 
 ## License
 
